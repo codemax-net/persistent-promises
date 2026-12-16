@@ -1,0 +1,207 @@
+/**
+* 	Contextual persistence and replay for asynchronous module functions
+*
+*	version	: 1.0 
+*	author	: dr. G.Metaxas
+* 	Copyright 2026 Ambianti B.V.
+* 	
+*	Permission is hereby granted, free of charge, to any person obtaining a copy of this software and 
+*	associated documentation files (the "Software"), to deal in the Software without restriction, 
+*	including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, 
+*	and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, 
+*	subject to the following conditions:
+*	
+*	The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+*	
+*	THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, 
+*	INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. 
+*	IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, 
+*	WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE 
+*	SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+*	
+*/
+import { createHash } from "node:crypto";
+
+export const persistentContext = Symbol.for("@codemax/persistent-promises.context");
+
+function hashSerializedValue(serialized) {
+  if (typeof serialized !== "string") {
+    throw new TypeError("serializer must return a string");
+  }
+  return createHash("sha256").update(serialized).digest("hex");
+}
+
+function isErrorValue(value) {
+  if (value instanceof Error) return true;
+  return value !== null
+    && typeof value === "object"
+    && Object.prototype.toString.call(value) === "[object Error]"
+    && typeof value.message === "string";
+}
+
+function serializePersistentError(error) {
+  if (!isErrorValue(error)) {
+    return { kind: "thrown-value", value: error };
+  }
+
+  return {
+    kind: "error",
+    className: error.constructor?.name || error.name,
+    name: error.name,
+    message: error.message,
+    ...(error.stack === undefined ? {} : { stack: error.stack }),
+  };
+}
+
+function globalErrorConstructor(name) {
+  if (typeof name !== "string") return undefined;
+  const candidate = Object.getOwnPropertyDescriptor(globalThis, name)?.value;
+  if (typeof candidate !== "function") return undefined;
+  if (candidate === Error || candidate.prototype instanceof Error) return candidate;
+}
+
+function deserializePersistentError(record) {
+  if (record?.kind === "thrown-value") return record.value;
+  if (record?.kind !== "error" || typeof record.message !== "string") {
+    throw new TypeError("Persistent exception record has an invalid shape");
+  }
+
+  const ErrorType = globalErrorConstructor(record.className)
+    ?? globalErrorConstructor(record.name)
+    ?? Error;
+  const error = ErrorType === AggregateError
+    ? new AggregateError([], record.message)
+    : new ErrorType(record.message);
+  if (typeof record.name === "string") error.name = record.name;
+  if (typeof record.stack === "string") error.stack = record.stack;
+  return error;
+}
+
+function resolveModuleUrl(moduleSpecifier) {
+  if (moduleSpecifier instanceof URL) return moduleSpecifier.href;
+  return import.meta.resolve(String(moduleSpecifier));
+}
+
+/**
+ * Creates an importer that wraps exported functions with result and error replay.
+ *
+ * `storageForModule(moduleUrl)` returns an adapter with `get(key)` and
+ * `set(key, record)` methods. Persisted values must be serializable by the adapter.
+ * Either method may return synchronously or return a promise.
+ * `serializer(callIdentity)` produces the input passed to `hash(serialized)`.
+ */
+export function createPersistentImporter({
+  storageForModule,
+  serializer = JSON.stringify,
+  hash = hashSerializedValue,
+  resolve = resolveModuleUrl,
+} = {}) {
+  if (typeof storageForModule !== "function") {
+    throw new TypeError("Persistent importer must provide a storageForModule function");
+  }
+  if (typeof serializer !== "function") {
+    throw new TypeError("serializer must be a function");
+  }
+  if (typeof hash !== "function") {
+    throw new TypeError("hash must be a function");
+  }
+  if (typeof resolve !== "function") {
+    throw new TypeError("resolve must be a function");
+  }
+
+  const inFlight = new Map();
+
+  return async function importPersist(moduleSpecifier) {
+    const resolvedUrl = resolve(moduleSpecifier);
+    const moduleUrl = resolvedUrl instanceof URL ? resolvedUrl.href : String(resolvedUrl);
+    const importedModule = await import(moduleUrl);
+    const storage = storageForModule(moduleUrl);
+    if (typeof storage?.get !== "function" || typeof storage?.set !== "function") {
+      throw new TypeError("storageForModule must return an adapter with get and set methods");
+    }
+
+    return Object.fromEntries(
+      Object.entries(importedModule).map(([name, exportedValue]) => {
+        if (typeof exportedValue !== "function") {
+          return [name, exportedValue];
+        }
+
+        return [
+          name,
+          new Proxy(exportedValue, {
+            async apply(target, thisArg, args) {
+              const receiver = thisArg ?? importedModule;
+              const receiverContext = receiver?.[persistentContext];
+              const callIdentity = {
+                moduleUrl,
+                operation: name,
+                args,
+                ...(receiverContext === undefined ? {} : { receiverContext }),
+              };
+              const hashInput = serializer(callIdentity);
+              const key = hash(hashInput);
+              if (typeof key !== "string" || key.length === 0) {
+                throw new TypeError("hash must return a non-empty string");
+              }
+
+              const record = await storage.get(key);
+              if (record?.status === "fulfilled") {
+                if (!Object.hasOwn(record, "value")) {
+                  throw new TypeError("Persistent fulfilled record must contain a value property");
+                }
+                return record.value;
+              }
+              if (record?.status === "rejected") {
+                throw deserializePersistentError(record.error);
+              }
+              if (record !== undefined && record !== null) {
+                throw new TypeError("Persistent storage returned an invalid record");
+              }
+
+              const pending = inFlight.get(key);
+              if (pending) {
+                return pending;
+              }
+
+              const execution = (async () => {
+                let result;
+                try {
+                  result = await Reflect.apply(target, receiver, args);
+                } catch (error) {
+                  try {
+                    await storage.set(key, {
+                      status: "rejected",
+                      error: serializePersistentError(error),
+                      savedAt: new Date().toISOString(),
+                    });
+                  } catch (persistenceError) {
+                    throw new AggregateError(
+                      [error, persistenceError],
+                      "Operation failed and its exception could not be persisted",
+                      { cause: error },
+                    );
+                  }
+                  throw error;
+                }
+
+                await storage.set(key, {
+                  status: "fulfilled",
+                  value: result,
+                  savedAt: new Date().toISOString(),
+                });
+                return result;
+              })();
+
+              inFlight.set(key, execution);
+              try {
+                return await execution;
+              } finally {
+                inFlight.delete(key);
+              }
+            },
+          }),
+        ];
+      }),
+    );
+  };
+}
