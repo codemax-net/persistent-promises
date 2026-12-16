@@ -22,7 +22,7 @@
 */
 import { createHash } from "node:crypto";
 
-export const persistentContext = Symbol.for("@codemax/persistent-promises.context");
+export const sPersistentContext = Symbol.for("@codemax/persistent-promises.context");
 
 function hashSerializedValue(serialized) {
   if (typeof serialized !== "string") {
@@ -131,7 +131,7 @@ export function createPersistentImporter({
           new Proxy(exportedValue, {
             async apply(target, thisArg, args) {
               const receiver = thisArg ?? importedModule;
-              const receiverContext = receiver?.[persistentContext];
+              const receiverContext = receiver?.[sPersistentContext];
               const callIdentity = {
                 moduleUrl,
                 operation: name,

@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   createPersistentImporter,
-  persistentContext,
+  sPersistentContext,
 } from "../import-persist.mjs";
 
 test("persistent wrapper supplies the source module as receiver", async () => {
@@ -32,15 +32,15 @@ test("persistent wrapper preserves a caller-bound receiver", async () => {
     }),
   })(moduleUrl);
   const firstReceiver = {
-    [persistentContext]: "receiver-one",
+    [sPersistentContext]: "receiver-one",
     moduleMarker: "first bound receiver",
   };
   const secondReceiver = {
-    [persistentContext]: "receiver-two",
+    [sPersistentContext]: "receiver-two",
     moduleMarker: "second bound receiver",
   };
   const replayReceiver = {
-    [persistentContext]: "receiver-one",
+    [sPersistentContext]: "receiver-one",
     moduleMarker: "different object with the same identity",
   };
   const getFirstBoundModuleMarker = operations.getModuleMarker.bind(firstReceiver);

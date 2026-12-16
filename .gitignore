@@ -1,6 +1,7 @@
 node_modules/
 coverage/
 npm-debug.log*
+.dev/
 *.tgz
 *.bak
 .DS_Store
