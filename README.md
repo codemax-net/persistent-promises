@@ -21,7 +21,7 @@ business domain.
 ```js
 import {
   createPersistentImporter,
-  persistentContext,
+  sPersistentContext,
 } from "@codemax/persistent-promises";
 
 const records = new Map();
@@ -43,7 +43,7 @@ const result = await operations.buildSummary(input);
 ```
 
 The base call identity uses the resolved module URL, export name, and arguments. A
-receiver's optional `persistentContext` token also contributes to identity. Change the
+receiver's optional `sPersistentContext` token also contributes to identity. Change the
 module URL when the module's behavior or execution context should produce a new
 identity.
 
@@ -63,12 +63,12 @@ module.
 
 The persistent identity includes the module URL, export name, and arguments. It does
 not include the full `thisArg`. When a custom receiver changes an operation's result,
-give it a stable identity using the exported `persistentContext` symbol, or represent
+give it a stable identity using the exported `sPersistentContext` symbol, or represent
 its relevant context in the arguments or module URL.
 
 ```js
 const receiver = {
-  [persistentContext]: "account:42",
+  [sPersistentContext]: "account:42",
   accountId: "42",
 };
 const loadAccount = operations.loadAccount.bind(receiver);
