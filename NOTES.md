@@ -39,13 +39,16 @@ For a wrapped call, the current implementation builds an identity from:
 - The call arguments
 - An optional receiver context token
 
-By default, `serializer` is `JSON.stringify`, and the default hash computes SHA-256 over
-the resulting string. JSON serialization preserves enumerable string-key order and
-array order, so `{ foo: 1 }` and `{ foo: "1" }` differ. It omits `undefined`, function,
-and symbol-valued object properties. Array holes and such array entries become `null`.
-Non-finite numbers become `null`, and `-0` becomes `0`. Circular values and `BigInt`
-cause serialization to throw. This default reflects JSON serialization behavior rather
-than attempting to define equivalence for every JavaScript value.
+By default, `serializer` is `jsSignature`, a compact structural signature serializer, and
+the default hash computes SHA-256 over the resulting string. `jsSignature` is intended
+for call identity and hashing rather than as a lossless serialization format. It covers
+primitives (including `-0` and `BigInt`), arrays, `Map`, `Set`, `Date`, `RegExp`,
+`ArrayBuffer`, `Buffer` and typed arrays, `Error`, `Promise`, `WeakMap`, functions,
+symbols, circular and shared references, and generic objects (by brand, constructor name,
+`toString()` output, and own enumerable properties). Object key order is significant. A
+throwing `toString()`, getter, or `Symbol.toStringTag` propagates as a serialization
+error. As with any structural signature, distinct values can occasionally share a
+signature, so supply a custom serializer when a different equivalence is required.
 
 Callers can supply a different serializer and hash function when they need another
 identity policy. For example, a serializer can normalize object keys if the application
@@ -58,9 +61,9 @@ Object.keys({ second: 2, first: 1 });  // ["second", "first"]
 ```
 
 Those objects produce different identities. The representation is based on serialized
-data rather than full JavaScript object identity. Separate objects with the same JSON
-representation share an identity, so functions should not rely on reference equality or
-aliasing between object arguments unless that distinction is represented explicitly.
+structural data rather than full JavaScript object identity. Separate objects with the
+same signature share an identity, so functions should not rely on reference equality
+unless a custom serializer represents that distinction explicitly.
 
 The module URL can carry stable execution context. A generic example might look like
 this:
@@ -144,8 +147,10 @@ provide stronger coordination when needed.
 
 The in-flight map exists only in one process. Multiple workers can still execute the
 same missing call at the same time unless the storage adapter or the operation provides
-cross-process coordination. A durable fulfilled or rejected record prevents later
-re-execution after it has been written, but it does not create a distributed lock.
+cross-process coordination. The library was designed with `@codemax/storage`-style
+backends in mind, where cross-process locking and atomic writes belong to the storage
+layer. A durable fulfilled or rejected record prevents later re-execution after it has
+been written, but the library itself does not create a distributed lock.
 
 Because identity is based on the module URL, export name, and arguments, reusing an
 identity means intentionally reusing its prior result. A function that reads changing

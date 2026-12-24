@@ -19,6 +19,13 @@ export async function fail(message) {
   throw new TypeError(`${message} ${failures}`);
 }
 
+export async function failWithNonStringMessage(message) {
+  failures += 1;
+  const error = new TypeError("placeholder");
+  error.message = message;
+  throw error;
+}
+
 export async function failWithForeignTypeError(message) {
   failures += 1;
   throw runInNewContext("new TypeError(message)", {

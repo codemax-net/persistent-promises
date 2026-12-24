@@ -1,10 +1,14 @@
 /**
 * 	Contextual persistence and replay for asynchronous module functions
 *
+*	Browser-compatible fork of @codemax/persistent-promises: replaces node:crypto
+*	with Web Crypto so the module can load in browsers. The hash function may be
+*	synchronous or return a promise.
+*
 *	version	: 1.0 
 *	author	: dr. G.Metaxas
-* 	Copyright 2026 Ambianti B.V.
-* 	
+*	Copyright 2026 Ambianti B.V.
+*	
 *	Permission is hereby granted, free of charge, to any person obtaining a copy of this software and 
 *	associated documentation files (the "Software"), to deal in the Software without restriction, 
 *	including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, 
@@ -20,15 +24,15 @@
 *	SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 *	
 */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./hash.mjs";
 
 export const sPersistentContext = Symbol.for("@codemax/persistent-promises.context");
 
-function hashSerializedValue(serialized) {
+async function hashSerializedValue(serialized) {
   if (typeof serialized !== "string") {
     throw new TypeError("serializer must return a string");
   }
-  return createHash("sha256").update(serialized).digest("hex");
+  return sha256Hex(serialized);
 }
 
 function isErrorValue(value) {
@@ -48,7 +52,7 @@ function serializePersistentError(error) {
     kind: "error",
     className: error.constructor?.name || error.name,
     name: error.name,
-    message: error.message,
+    message: typeof error.message === "string" ? error.message : String(error.message),
     ...(error.stack === undefined ? {} : { stack: error.stack }),
   };
 }
@@ -69,9 +73,14 @@ function deserializePersistentError(record) {
   const ErrorType = globalErrorConstructor(record.className)
     ?? globalErrorConstructor(record.name)
     ?? Error;
-  const error = ErrorType === AggregateError
-    ? new AggregateError([], record.message)
-    : new ErrorType(record.message);
+  let error;
+  try {
+    error = ErrorType === AggregateError
+      ? new AggregateError([], record.message)
+      : new ErrorType(record.message);
+  } catch {
+    error = new Error(record.message);
+  }
   if (typeof record.name === "string") error.name = record.name;
   if (typeof record.stack === "string") error.stack = record.stack;
   return error;
@@ -79,8 +88,98 @@ function deserializePersistentError(record) {
 
 function resolveModuleUrl(moduleSpecifier) {
   if (moduleSpecifier instanceof URL) return moduleSpecifier.href;
-  return import.meta.resolve(String(moduleSpecifier));
+  if (typeof import.meta.resolve === "function") return import.meta.resolve(String(moduleSpecifier));
+  return new URL(String(moduleSpecifier), import.meta.url).href;
 }
+
+// Signature for hashing; different values can occasionally share a signature.
+function jsSignature(value, path='this', refs=new WeakMap()){
+	if (value === undefined) return "undefined";
+	if (value === null) return "null";
+	const vtype=typeof value;
+	switch (vtype) {
+		case "boolean":
+			return `${value}`;
+		case "number":
+			return Object.is(value,-0)?"-0":`${value}`;
+		case "bigint":
+			return `${value}n`;
+		case "string":
+			return JSON.stringify(value);
+		case "symbol": {
+			const globalKey=Symbol.keyFor(value);
+			if(globalKey !== undefined) return `Symbol.for(${JSON.stringify(globalKey)})`;
+		}
+	};
+
+	if(refs.has(value)){
+		return path;
+	};
+	refs.set(value,path);
+	switch(vtype){
+		case "symbol": {
+			return `Symbol(${value.description === undefined ? "" : JSON.stringify(value.description)})`;
+		}
+		case "function":{
+			const source = Function.prototype.toString.call(value);
+			return `Function(${JSON.stringify(value.constructor?.name ?? "Function")},${JSON.stringify(value.name ?? "")},${JSON.stringify(source)})`;
+		}
+	};
+	const list = (open, items, close) =>`${open}${items.join(',')}${close}`;
+	const write = (item,itemPath) => jsSignature(item,itemPath,refs);
+	const esc=(key)=> jsSignature(key);
+	const dot=(key)=> `[${esc(key)}]`;
+	
+	if (Array.isArray(value)) return list("[", value.map((v,i)=>write(v,`${path}[${i}]`)), "]");
+	const brand = Object.prototype.toString.call(value);
+	const ownProps = () => list("{", Reflect.ownKeys(value)
+				.filter(k=>Object.prototype.propertyIsEnumerable.call(value,k))
+				.map(k=>[k,value[k]])
+				.map(([k,v])=>
+				dot(k)
+				+':'+
+				write(v,`${path}${dot(k)}`)), 
+			"}");
+	const objectPrefix = () => {
+		const ctorName = JSON.stringify(value.constructor?.name ?? "Object");
+		const toStringValue = typeof value.toString === "function"
+			? JSON.stringify(String(value.toString()))
+			: "undefined";
+		return `${brand.slice(8,-1)}(${ctorName},${toStringValue}`;
+	};
+	if (ArrayBuffer.isView(value)) {
+		if (globalThis.Buffer?.isBuffer?.(value)) return `Buffer(${JSON.stringify(value.toString("hex"))})`;
+		const bytes = brand === "[object DataView]"
+			? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+			: value;
+		return list(`${brand.slice(8,-1)}([`, Array.from(bytes).map((v,i)=>write(v,`${path}[${i}]`)), "])");
+	}
+	switch (brand) {
+		case "[object Map]":
+			return list("Map([", [...value].map(([k, v],i) => `[${write(k,`${path}@${i}`)}, ${write(v,`${path}@${i}v`)}]`), "])");
+		case "[object Set]":
+			return list("Set(", [...value].map((v,i)=>write(v, `${path}[${i}]`)), ")");
+		case "[object Date]":
+			return `Date(${value.toUTCString()})`;
+		case "[object RegExp]":
+			return `/${JSON.stringify(value.source)}/${value.flags}`;
+		case "[object ArrayBuffer]":
+			return list("ArrayBuffer([", Array.from(new Uint8Array(value)).map((v,i)=>write(v,`${path}[${i}]`)), "])");
+		case "[object Error]":
+			return `Error(${JSON.stringify(value.constructor?.name ?? value.name ?? "Error")},${write(value.name,`${path}.name`)},${write(value.message,`${path}.message`)})`;
+		case "[object WeakMap]":
+			return "WeakMap()";
+		case "[object Promise]":
+			return "Promise()";
+		case "[object Object]":
+			return `${objectPrefix()},${ownProps()})`;
+		default: {
+			const hasProps = Reflect.ownKeys(value).some(k=>Object.prototype.propertyIsEnumerable.call(value,k));
+			return `${objectPrefix()}${hasProps?','+ownProps():''})`;
+		}
+	}
+}
+
 
 /**
  * Creates an importer that wraps exported functions with result and error replay.
@@ -89,10 +188,11 @@ function resolveModuleUrl(moduleSpecifier) {
  * `set(key, record)` methods. Persisted values must be serializable by the adapter.
  * Either method may return synchronously or return a promise.
  * `serializer(callIdentity)` produces the input passed to `hash(serialized)`.
+ * `hash(serialized)` may return a string or a promise of a string.
  */
 export function createPersistentImporter({
   storageForModule,
-  serializer = JSON.stringify,
+  serializer = jsSignature,
   hash = hashSerializedValue,
   resolve = resolveModuleUrl,
 } = {}) {
@@ -139,23 +239,9 @@ export function createPersistentImporter({
                 ...(receiverContext === undefined ? {} : { receiverContext }),
               };
               const hashInput = serializer(callIdentity);
-              const key = hash(hashInput);
+              const key = await hash(hashInput);
               if (typeof key !== "string" || key.length === 0) {
                 throw new TypeError("hash must return a non-empty string");
-              }
-
-              const record = await storage.get(key);
-              if (record?.status === "fulfilled") {
-                if (!Object.hasOwn(record, "value")) {
-                  throw new TypeError("Persistent fulfilled record must contain a value property");
-                }
-                return record.value;
-              }
-              if (record?.status === "rejected") {
-                throw deserializePersistentError(record.error);
-              }
-              if (record !== undefined && record !== null) {
-                throw new TypeError("Persistent storage returned an invalid record");
               }
 
               const pending = inFlight.get(key);
@@ -164,6 +250,20 @@ export function createPersistentImporter({
               }
 
               const execution = (async () => {
+                const record = await storage.get(key);
+                if (record?.status === "fulfilled") {
+                  if (!Object.hasOwn(record, "value")) {
+                    throw new TypeError("Persistent fulfilled record must contain a value property");
+                  }
+                  return record.value;
+                }
+                if (record?.status === "rejected") {
+                  throw deserializePersistentError(record.error);
+                }
+                if (record !== undefined && record !== null) {
+                  throw new TypeError("Persistent storage returned an invalid record");
+                }
+
                 let result;
                 try {
                   result = await Reflect.apply(target, receiver, args);
@@ -196,7 +296,9 @@ export function createPersistentImporter({
               try {
                 return await execution;
               } finally {
-                inFlight.delete(key);
+                if (inFlight.get(key) === execution) {
+                  inFlight.delete(key);
+                }
               }
             },
           }),

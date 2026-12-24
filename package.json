@@ -1,22 +1,25 @@
 {
   "name": "@codemax/persistent-promises",
   "version": "0.1.0",
-  "description": "Contextual persistence and replay for asynchronous module functions",
+  "description": "Browser-compatible contextual persistence and replay for asynchronous module functions",
   "author": "G.Metaxas",
   "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "engines": {
     "node": ">=20.6.0"
   },
   "main": "./import-persist.mjs",
   "exports": {
-    ".": "./import-persist.mjs"
+    ".": "./import-persist.mjs",
+    "./hash.mjs": "./hash.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },
   "files": [
     "import-persist.mjs",
+    "hash.mjs",
     "README.md",
     "test/"
   ],
