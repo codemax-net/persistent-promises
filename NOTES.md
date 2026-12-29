@@ -93,26 +93,42 @@ arguments, or module URL.
 For a wrapped call, the execution layer follows this sequence:
 
 1. Build the call identity and read the corresponding storage record.
-2. If the record is fulfilled, return its caller-owned value.
-3. If an identical call is already running in this process, wait for that promise and
+2. If `rerunNeeded({ moduleUrl, operation, args, receiverContext })` returns true, skip
+   the stored-record checks below and continue at step 7, so the operation runs again
+   and a fresh outcome replaces the stored record.
+3. If the record is fulfilled, return its caller-owned value.
+4. If the record is rejected, rethrow its saved exception.
+5. If an identical call is already running in this process, wait for that promise and
    return its result.
-4. Otherwise, invoke the original function with its call-site receiver or source module
-   namespace, along with the original arguments.
-5. If it succeeds, store a fulfilled record before returning the result. If it throws,
+6. If the record is pending, the outcome of an earlier run is unknown. The pending
+   record stores the `isIdempotent({ moduleUrl, operation, args, receiverContext })`
+   decision made when it was written. If that recorded decision is true, the call may
+   run again; otherwise throw `UnknownOutcomeError`.
+7. Write a `pending` record (including the `isIdempotent` decision), then invoke the
+   original function with its call-site receiver or source module namespace, along with
+   the original arguments.
+8. If it succeeds, store a fulfilled record before returning the result. If it throws,
    serialize and store a rejected record before rethrowing the original exception.
 
 Storing the result before returning means the caller only observes success after the
-persistence write succeeds. Storing a rejected record before rethrowing lets later calls
-reproduce the failure without executing the function again. The in-flight map avoids
-duplicate execution for identical calls that overlap inside one process. Durable storage
-lets a later process replay completed calls without invoking their functions again.
+persistence write succeeds. Writing the pending record first means an interrupted call
+leaves evidence, so a later process raises `UnknownOutcomeError` rather than silently
+repeating non-idempotent work. The error carries the key, call identity, and pending
+record so the caller can verify the outcome and update the storage record directly.
+Storing a rejected record before rethrowing lets later calls reproduce the failure
+without executing the function again. The in-flight map avoids duplicate execution for
+identical calls that overlap inside one process. Durable storage lets a later process
+replay completed calls without invoking their functions again.
 
 ## A function result is a checkpoint
 
 Each wrapped function call forms a checkpoint at its function boundary. When execution
 restarts, the wrapper checks for that call's fulfilled or rejected record. A fulfilled
-record returns its result. A rejected record throws its saved exception. If no record
-exists, it invokes the function from its beginning.
+record returns its result. A rejected record throws its saved exception. A pending record
+means the previous attempt started but did not finish; if the pending record was not marked
+idempotent, the wrapper raises `UnknownOutcomeError` until the caller verifies the outcome
+and updates the storage record. If no record exists, it invokes the function from its
+beginning.
 
 This records completed function results. It does not capture a JavaScript stack, local
 variables, or the position of an unfinished function between `await` statements. Long
@@ -140,10 +156,12 @@ identity changes. Error records preserve the constructor name, `name`, `message`
 `stack`. Custom error constructors must be registered on `globalThis` by constructor
 name. Additional properties, `cause`, and `AggregateError.errors` are not preserved. A
 process crash after an external side effect succeeds but before its result or error is
-stored can repeat that side effect on retry. Operations that change external systems
-should use the same durable call identity as an idempotency key where the external
-service supports it. A transactional outbox or a transaction shared with the effect can
-provide stronger coordination when needed.
+stored leaves a pending record; the next call raises `UnknownOutcomeError` instead of
+silently repeating the side effect, unless that pending record was marked idempotent by
+`isIdempotent`. Operations that change external systems should use the same durable call
+identity as an idempotency key where the external service supports it. A transactional
+outbox or a transaction shared with the effect can provide stronger coordination when
+needed.
 
 The in-flight map exists only in one process. Multiple workers can still execute the
 same missing call at the same time unless the storage adapter or the operation provides

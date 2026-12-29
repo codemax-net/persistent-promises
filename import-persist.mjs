@@ -183,51 +183,18 @@ function jsSignature(value, path='this', refs=new WeakMap()){
 
 /**
  * Raised when a call started but never settled (for example the process stopped
- * during it), and the operation is not marked idempotent. The outcome is unknown:
- * the caller must verify it and settle it with `resolveUnknownOutcome`.
+ * during it), and the operation's pending record is not marked idempotent. The
+ * outcome is unknown: the caller can inspect `key`, `callIdentity`, and `record`
+ * to verify the outcome and then update the storage record directly.
  */
 export class UnknownOutcomeError extends Error {
-  constructor({ key, moduleUrl, operation, startedAt }) {
-    super(`Outcome of ${operation} is unknown: it started at ${startedAt ?? "an unknown time"} and did not finish`);
+  constructor({ key, callIdentity, record }) {
+    super(`Outcome of ${callIdentity.operation} is unknown: it started at ${record?.startedAt ?? "an unknown time"} and did not finish`);
     this.name = "UnknownOutcomeError";
     this.key = key;
-    this.moduleUrl = moduleUrl;
-    this.operation = operation;
-    this.startedAt = startedAt;
+    this.callIdentity = callIdentity;
+    this.record = record;
   }
-}
-
-/**
- * Settles a call whose outcome was unknown. `outcome` is either
- * `{ done: value }` (the call took effect; later replays return `value`) or
- * `{ notDone: true }` (it did not take effect; the next call runs it again).
- * The storage adapter must provide `delete(key)` for the second form.
- * @param {UnknownOutcomeError} error The error thrown by the importer.
- * @param {{done: *}|{notDone: true}} outcome The verified outcome.
- * @param {Function} storageForModule The same accessor given to createPersistentImporter.
- */
-export async function resolveUnknownOutcome(error, outcome, storageForModule) {
-  if (!(error instanceof UnknownOutcomeError)) {
-    throw new TypeError("resolveUnknownOutcome requires an UnknownOutcomeError");
-  }
-  const storage = storageForModule(error.moduleUrl);
-  if (outcome && Object.hasOwn(outcome, "done")) {
-    await storage.set(error.key, {
-      status: "fulfilled",
-      value: outcome.done,
-      savedAt: new Date().toISOString(),
-      resolvedFrom: "pending",
-    });
-    return;
-  }
-  if (outcome?.notDone === true) {
-    if (typeof storage.delete !== "function") {
-      throw new TypeError("The storage adapter must provide delete(key) to settle a call as not done");
-    }
-    await storage.delete(error.key);
-    return;
-  }
-  throw new TypeError("outcome must be { done: value } or { notDone: true }");
 }
 
 /**
@@ -238,13 +205,20 @@ export async function resolveUnknownOutcome(error, outcome, storageForModule) {
  * Either method may return synchronously or return a promise.
  * `serializer(callIdentity)` produces the input passed to `hash(serialized)`.
  * `hash(serialized)` may return a string or a promise of a string.
+ * `isIdempotent({ operation, args, moduleUrl, receiverContext })` decides whether a
+ * pending record written for the call may be executed again; the decision is stored
+ * on the pending record.
+ * `rerunNeeded({ operation, args, moduleUrl, receiverContext })` lets the caller force
+ * a fresh execution and store a new outcome in place of any existing fulfilled,
+ * rejected, or pending record.
  */
 export function createPersistentImporter({
   storageForModule,
   serializer = jsSignature,
   hash = hashSerializedValue,
   resolve = resolveModuleUrl,
-  idempotent = () => false,
+  isIdempotent=({operation,args,moduleUrl,receiverContext}) => false,
+  rerunNeeded=({operation,args,moduleUrl,receiverContext}) => false
 } = {}) {
   if (typeof storageForModule !== "function") {
     throw new TypeError("Persistent importer must provide a storageForModule function");
@@ -258,24 +232,30 @@ export function createPersistentImporter({
   if (typeof resolve !== "function") {
     throw new TypeError("resolve must be a function");
   }
-  if (typeof idempotent !== "function") {
-    throw new TypeError("idempotent must be a function of the operation name");
+  if (typeof isIdempotent !== "function") {
+    throw new TypeError("isIdempotent must be a function");
   }
-
+  if (typeof rerunNeeded !== "function") {
+    throw new TypeError("rerunNeeded must be a function");
+  }
   const inFlight = new Map();
 
   return async function importPersist(moduleSpecifier) {
-	if(typeof moduleSpecifier === 'function'){
-		moduleSpecifier={[moduleSpecifier.name]:moduleSpecifier};
-	};
-	const persistentContext=moduleSpecifier?.[sPersistentContext];
-	if(persistentContext && Array.isArray(moduleSpecifier)){
-		moduleSpecifier=Object.fromEntries(moduleSpecifier.map(f=>((typeof f==='function')&&f.name)?[f.name,f]:null).filter(f=>f));
-		moduleSpecifier[sPersistentContext]=persistentContext;
-	}
-    const resolvedUrl =persistentContext??resolve(moduleSpecifier);
-    const moduleUrl =persistentContext??(resolvedUrl instanceof URL ? resolvedUrl.href : String(resolvedUrl));
-    const importedModule = persistentContext?moduleSpecifier:(await import(moduleUrl));
+    const persistentContext = moduleSpecifier?.[sPersistentContext];
+    if (persistentContext && typeof moduleSpecifier === "function") {
+      moduleSpecifier = { [moduleSpecifier.name]: moduleSpecifier };
+      moduleSpecifier[sPersistentContext] = persistentContext;
+    } else if (persistentContext && Array.isArray(moduleSpecifier)) {
+      moduleSpecifier = Object.fromEntries(
+        moduleSpecifier
+          .map(f => (typeof f === "function" && f.name) ? [f.name, f] : null)
+          .filter(Boolean)
+      );
+      moduleSpecifier[sPersistentContext] = persistentContext;
+    }
+    const resolvedUrl = persistentContext ?? resolve(moduleSpecifier);
+    const moduleUrl = persistentContext ?? (resolvedUrl instanceof URL ? resolvedUrl.href : String(resolvedUrl));
+    const importedModule = persistentContext ? moduleSpecifier : await import(moduleUrl);
     const storage = storageForModule(moduleUrl);
     if (typeof storage?.get !== "function" || typeof storage?.set !== "function") {
       throw new TypeError("storageForModule must return an adapter with get and set methods");
@@ -312,24 +292,28 @@ export function createPersistentImporter({
 
               const execution = (async () => {
                 const record = await storage.get(key);
-                if (record?.status === "fulfilled") {
-                  if (!Object.hasOwn(record, "value")) {
-                    throw new TypeError("Persistent fulfilled record must contain a value property");
+                if (!rerunNeeded(callIdentity)) {
+                  if (record?.status === "fulfilled") {
+                    if (!Object.hasOwn(record, "value")) {
+                      throw new TypeError("Persistent fulfilled record must contain a value property");
+                    }
+                    return record.value;
                   }
-                  return record.value;
-                }
-                if (record?.status === "rejected") {
-                  throw deserializePersistentError(record.error);
-                }
-                if (record?.status === "pending" && !idempotent(name)) {
-                  throw new UnknownOutcomeError({ key, moduleUrl, operation: name, startedAt: record.startedAt });
-                }
-                if (record !== undefined && record !== null && record.status !== "pending") {
-                  throw new TypeError("Persistent storage returned an invalid record");
+                  if (record?.status === "rejected") {
+                    throw deserializePersistentError(record.error);
+                  }
+                  if (record?.status === "pending" && !record?.idempotent) {
+                    // The call is pending and we cannot risk running it again.
+                    // The caller can inspect the error fields to settle storage.
+                    throw new UnknownOutcomeError({ key, callIdentity, record });
+                  }
+                  if (record !== undefined && record !== null && record.status !== "pending") {
+                    throw new TypeError("Persistent storage returned an invalid record");
+                  }
                 }
 
                 // Written before the call, so a stop during the call leaves evidence of it.
-                await storage.set(key, { status: "pending", startedAt: new Date().toISOString() });
+                await storage.set(key, { status: "pending", idempotent:isIdempotent(callIdentity),startedAt: new Date().toISOString() });
                 let result;
                 try {
                   result = await Reflect.apply(target, receiver, args);

@@ -30,9 +30,17 @@ When a wrapped function is called, the importer:
 2. If the same key is already running in this importer instance, waits for that promise.
 3. Reads the record from storage. A fulfilled record returns its saved value; a rejected
    record rethrows the saved error. Neither calls the original function.
-4. Otherwise invokes the function with the caller's receiver (or the source module), then
-   stores either a fulfilled record with the result or a rejected record with the
-   serialized error, and only then returns or rethrows.
+4. Otherwise writes a `pending` record, invokes the function with the caller's receiver
+   (or the source module), then stores either a fulfilled record with the result or a
+   rejected record with the serialized error, and only then returns or rethrows.
+
+The `pending` record is the crash marker: if the process stops while the function runs,
+the next call sees an unfinished call. By default that raises `UnknownOutcomeError`, and
+the caller can inspect the error and update the storage record directly. Operations that
+are safe to repeat can be marked with the `isIdempotent` option, whose decision is stored
+on the pending record; a pending record marked idempotent is simply run again. A
+`rerunNeeded(callIdentity)` policy lets the caller force a fresh execution and store a
+new outcome in place of any stored fulfilled, rejected, or pending record for that call.
 
 Function exports are wrapped in a `Proxy`; non-function exports pass through unchanged.
 A record is written once per identity and replayed thereafter, so the same call gives the
@@ -78,11 +86,125 @@ receiver's optional `sPersistentContext` token also contributes to identity. Cha
 module URL when the module's behavior or execution context should produce a new
 identity.
 
+### Inline modules
+
+Besides module specifiers and URLs, `importPersist` accepts an in-memory module object,
+an array of named functions, or a single named function. Such inline modules have no URL
+of their own, so give them a stable identity with `sPersistentContext`; that token is
+used as the module identity in the call signature.
+
+```js
+import { sPersistentContext } from "@codemax/persistent-promises";
+
+const inlineModule = {
+  [sPersistentContext]: "invoice-actions:v1",
+  async buildInvoice(input) {
+    // ...
+  },
+};
+const invoiceOperations = await importPersist(inlineModule);
+
+// Or an array of named functions:
+const functions = [buildInvoice, sendInvoice];
+functions[sPersistentContext] = "invoice-actions:v1";
+const operationsFromArray = await importPersist(functions);
+```
+
+For arrays, only named functions are included; other entries are ignored. A single
+function is exposed under its own name. Inline modules are executed directly — they are
+not imported — and `storageForModule` receives the `sPersistentContext` token as its
+`moduleUrl` argument.
+
+## Pending calls and unknown outcomes
+
+Before executing a function, the importer writes:
+
+```js
+{
+  status: "pending",
+  idempotent: false,
+  startedAt: "ISO-8601 timestamp"
+}
+```
+
+`idempotent` is the result of the configured `isIdempotent(callIdentity)` policy at
+the time the call started, so the decision travels with the pending record.
+
+When a later call finds a `pending` record, the previous run was interrupted (or its final
+write failed), so the outcome is unknown. If the record is not marked idempotent, the
+importer throws `UnknownOutcomeError` and does not call the function again.
+
+`UnknownOutcomeError` carries:
+
+- `key` — the storage key
+- `callIdentity` — `{ moduleUrl, operation, args, receiverContext? }`
+- `record` — the pending record (including `startedAt`)
+- `message` — `Outcome of <operation> is unknown: it started at <startedAt> and did not finish`
+
+If the caller can verify the outcome by other means, it can settle the record directly
+through the same storage adapter it supplied:
+
+```js
+import { UnknownOutcomeError } from "@codemax/persistent-promises";
+
+try {
+  await operations.buildInvoice(input);
+} catch (error) {
+  if (error instanceof UnknownOutcomeError) {
+    // Check whether the invoice was actually created, then update the record.
+    await storage.set(error.key, {
+      status: "fulfilled",
+      value: invoice,
+      savedAt: new Date().toISOString(),
+    });
+    // Or, if it was not created, delete the pending record so the next call runs again:
+    // await storage.delete(error.key);
+  } else {
+    throw error;
+  }
+}
+```
+
+Operations that are safe to repeat can instead opt into automatic re-execution:
+
+```js
+const importPersist = createPersistentImporter({
+  storageForModule,
+  isIdempotent: callIdentity => callIdentity.operation === "refreshCache",
+});
+```
+
+When `isIdempotent` returns true, the pending record is written with `idempotent: true`.
+If that pending record is found later, the importer overwrites it and runs the function
+again without raising `UnknownOutcomeError`. A pending record written as
+`idempotent: false` is never re-executed, even if the current policy would allow it.
+
+To force a fresh execution regardless of stored records, provide `rerunNeeded`:
+
+```js
+const importPersist = createPersistentImporter({
+  storageForModule,
+  rerunNeeded: callIdentity =>
+    callIdentity.operation === "buildReport" && callIdentity.args[0].version === 2,
+});
+```
+
+When `rerunNeeded(callIdentity)` returns true, the importer ignores the existing
+fulfilled, rejected, or pending record, writes a new pending record, and executes the
+function again. The new outcome is stored in place of the old record, so the caller can
+decide when a fresh result should replace a previously persisted one.
+
 ## Execution behavior
 
 - Function exports are wrapped in a `Proxy`. Other exports are returned unchanged.
 - A fulfilled record is returned without calling the original function.
 - A rejected record rethrows the saved error without calling the original function.
+- A `pending` record raises `UnknownOutcomeError` unless the record itself is marked
+  `idempotent`, in which case it is executed again.
+- A pending record is written before each execution, recording the `isIdempotent`
+  decision; fulfilled and rejected records are written after it.
+- When `rerunNeeded(callIdentity)` returns true, stored fulfilled, rejected, and pending
+  records are ignored and the operation is executed again.
 - Identical calls already in progress in the same importer instance share one promise.
 - Failed calls are stored as rejected records and replayed on later calls with the same
   identity. Clear or replace that record, or use a different identity, to retry a
@@ -98,9 +220,10 @@ Concurrent callers that share one in-flight operation receive the same result ob
 reference. Treat results as immutable when using in-flight coalescing.
 
 Durable replay does not capture an unfinished JavaScript stack. If a process stops
-before a fulfilled or rejected record is stored, the next call starts the function
-again. External side effects should use idempotency keys or another coordination
-mechanism when repeating the effect would be unsafe.
+during a call, its pending record is left behind; the next call reports
+`UnknownOutcomeError` instead of silently repeating the work unless the operation is
+marked idempotent. External side effects should use idempotency keys or another
+coordination mechanism when repeating the effect would be unsafe.
 
 ### Serialization and hashing
 
@@ -156,10 +279,16 @@ Provide a `storageForModule(moduleUrl)` function that returns an adapter with `g
 and `set(key, record)` methods. The importer calls this factory once per
 `importPersist(moduleSpecifier)` call, so the returned adapter can close over contextual
 values from the resolved module URL. Either storage method may return a value
-synchronously or return a promise. `get` returns a fulfilled record, a rejected record,
-or an absent value. `set` stores one of these record shapes:
+synchronously or return a promise. `get` returns a pending record, a fulfilled record, a
+rejected record, or an absent value. `set` stores one of these record shapes:
 
 ```js
+{
+  status: "pending",
+  idempotent: false,
+  startedAt: "ISO-8601 timestamp"
+}
+
 {
   status: "fulfilled",
   value: result,
@@ -172,6 +301,11 @@ or an absent value. `set` stores one of these record shapes:
   savedAt: "ISO-8601 timestamp"
 }
 ```
+
+The importer itself only uses `get` and `set`. A `delete(key)` method is not required by
+the importer, but it is convenient if you want to clear a pending record after verifying
+that a call did not take effect. To settle an unknown outcome as done, write a fulfilled
+record with `set`.
 
 `get` must return a record object owned by the caller, or otherwise isolated from
 storage's internal mutable state. `set` must take a snapshot of the record before it
@@ -203,6 +337,8 @@ const importPersist = createPersistentImporter({
   serializer: serializeCallIdentity,
   hash: hashSerializedCall,
   resolve: resolveModuleSpecifier,
+  isIdempotent: callIdentity => false,
+  rerunNeeded: callIdentity => false,
 });
 ```
 
@@ -212,6 +348,16 @@ plus `receiverContext` when present. Its result is passed to `hash`, which defau
 Web Crypto SHA-256 and may return a non-empty string or a promise of one. Thrown values are
 always stored and replayed for the same call identity. The library's built-in error
 serializer and deserializer handle error records.
+
+`isIdempotent` defaults to `() => false` and receives the call identity object
+(`{ moduleUrl, operation, args, receiverContext? }`). Its return value is stored as
+`idempotent` on the pending record and decides whether a later call may safely
+re-execute that pending call instead of raising `UnknownOutcomeError`.
+
+`rerunNeeded` defaults to `() => false` and receives the call identity object
+(`{ moduleUrl, operation, args, receiverContext? }`). When it returns true, stored records
+are ignored, the operation is executed again, and the fresh outcome is stored in place of
+the existing record.
 
 `resolve` synchronously converts a module specifier to its resolved URL. The default
 resolver uses `import.meta.resolve` when available and otherwise resolves the specifier

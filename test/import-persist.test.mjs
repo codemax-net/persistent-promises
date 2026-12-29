@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   createPersistentImporter,
   sPersistentContext,
+  UnknownOutcomeError,
 } from "../import-persist.mjs";
 
 test("persistent wrapper supplies the source module as receiver", async () => {
@@ -272,23 +273,21 @@ test("persistent importer validates the fulfilled record value property", async 
 
 test("persistent importer waits for promise-based writes before returning", async () => {
   const records = new Map();
-  let finishWrite;
-  let notifyWriteStarted;
-  const writeStarted = new Promise(resolve => {
-    notifyWriteStarted = resolve;
-  });
+  const writes = [];
   const storage = {
     get(key) {
       const record = records.get(key);
       return record === undefined ? undefined : structuredClone(record);
     },
     set(key, record) {
-      notifyWriteStarted();
       return new Promise(resolve => {
-        finishWrite = () => {
-          records.set(key, structuredClone(record));
-          resolve();
-        };
+        writes.push({
+          record: structuredClone(record),
+          commit() {
+            records.set(key, structuredClone(record));
+            resolve();
+          },
+        });
       });
     },
   };
@@ -302,11 +301,16 @@ test("persistent importer waits for promise-based writes before returning", asyn
     operationReturned = true;
     return result;
   });
-  await writeStarted;
-  await Promise.resolve();
+  while (writes.length < 1) await new Promise(resolve => setImmediate(resolve));
   assert.equal(operationReturned, false);
+  assert.equal(writes[0].record.status, "pending");
 
-  finishWrite();
+  writes[0].commit();
+  while (writes.length < 2) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(operationReturned, false);
+  assert.equal(writes[1].record.status, "fulfilled");
+
+  writes[1].commit();
   assert.deepEqual(await resultPromise, {
     executions: 1,
     input: { value: "durable write" },
@@ -356,7 +360,7 @@ test("persistent importer coalesces concurrent identical calls before storage lo
   assert.deepEqual(firstResult, { executions: 1, input: { value: "shared" } });
   assert.deepEqual(secondResult, firstResult);
   assert.equal(getCalls, 1);
-  assert.equal(setCalls, 1);
+  assert.equal(setCalls, 2);
 });
 
 test("persistent importer coerces non-string error messages for replay", async () => {
@@ -595,6 +599,218 @@ test("persistent importer propagates serializer and storage failures", async () 
     storageForModule: () => ({}),
   });
   await assert.rejects(invalidAdapter(invalidRecordUrl), /storageForModule must return an adapter/);
+});
+
+test("persistent importer writes a pending record before execution", async () => {
+  const records = new Map();
+  const writes = [];
+  const storage = {
+    get: key => records.get(key),
+    set(key, record) {
+      writes.push(structuredClone(record));
+      records.set(key, structuredClone(record));
+    },
+    delete: key => records.delete(key),
+  };
+  const moduleUrl = new URL("./fixtures/persistent-operation.mjs", import.meta.url);
+  moduleUrl.searchParams.set("test-case", "pending-before-execution");
+  const idempotentIdentities = [];
+  const operations = await createPersistentImporter({
+    storageForModule: () => storage,
+    isIdempotent(callIdentity) {
+      idempotentIdentities.push(callIdentity);
+      return callIdentity.operation === "execute";
+    },
+  })(moduleUrl);
+
+  await operations.execute({ value: "tracked" });
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].status, "pending");
+  assert.equal(typeof writes[0].startedAt, "string");
+  assert.equal(writes[0].idempotent, true);
+  assert.equal(writes[1].status, "fulfilled");
+  assert.equal(idempotentIdentities.length, 1);
+  assert.equal(idempotentIdentities[0].operation, "execute");
+  assert.deepEqual(idempotentIdentities[0].args, [{ value: "tracked" }]);
+  assert.equal(idempotentIdentities[0].moduleUrl, moduleUrl.href);
+});
+
+test("persistent importer raises UnknownOutcomeError for an unsettled pending record", async () => {
+  const records = new Map();
+  let executions = 0;
+  const storage = {
+    get: key => records.get(key),
+    set: (key, record) => records.set(key, structuredClone(record)),
+    delete: key => records.delete(key),
+  };
+  const inline = {
+    [sPersistentContext]: "ctx-pending-unknown",
+    async work(value) {
+      executions += 1;
+      return { value, executions };
+    },
+  };
+  const operations = await createPersistentImporter({
+    storageForModule: () => storage,
+    hash: () => "pending-key",
+  })(inline);
+  const pending = { status: "pending", startedAt: "2026-01-01T00:00:00.000Z" };
+  records.set("pending-key", structuredClone(pending));
+
+  await assert.rejects(operations.work("x"), error => {
+    assert.ok(error instanceof UnknownOutcomeError);
+    assert.equal(error.key, "pending-key");
+    assert.equal(error.callIdentity.moduleUrl, "ctx-pending-unknown");
+    assert.equal(error.callIdentity.operation, "work");
+    assert.deepEqual(error.callIdentity.args, ["x"]);
+    assert.deepEqual(error.record, pending);
+    assert.match(error.message, /Outcome of work is unknown/);
+    return true;
+  });
+  assert.equal(executions, 0);
+
+  // A caller can settle the record directly through the storage adapter using error.key.
+  await storage.set("pending-key", { status: "fulfilled", value: { settled: true } });
+  assert.deepEqual(await operations.work("x"), { settled: true });
+});
+
+test("persistent importer re-executes a pending record when the stored decision is idempotent", async () => {
+  const records = new Map();
+  let executions = 0;
+  const storage = {
+    get: key => records.get(key),
+    set: (key, record) => records.set(key, structuredClone(record)),
+    delete: key => records.delete(key),
+  };
+  const inline = {
+    [sPersistentContext]: "ctx-pending-idempotent",
+    async work(value) {
+      executions += 1;
+      return { value, executions };
+    },
+  };
+  const operations = await createPersistentImporter({
+    storageForModule: () => storage,
+    hash: () => "idempotent-key",
+    isIdempotent: callIdentity => callIdentity.operation === "work",
+  })(inline);
+  records.set("idempotent-key", {
+    status: "pending",
+    idempotent: true,
+    startedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  assert.deepEqual(await operations.work("x"), { value: "x", executions: 1 });
+  assert.equal(executions, 1);
+  assert.equal(records.get("idempotent-key").status, "fulfilled");
+
+  // A pending record written for a non-idempotent call is not re-executed even if
+  // the current policy would allow it.
+  executions = 0;
+  records.set("idempotent-key", { status: "pending", idempotent: false, startedAt: "2026-01-01T00:00:00.000Z" });
+  await assert.rejects(operations.work("x"), UnknownOutcomeError);
+  assert.equal(executions, 0);
+});
+
+test("rerunNeeded re-executes an operation and ignores stored records", async () => {
+  const records = new Map();
+  let executions = 0;
+  const storage = {
+    get: key => records.get(key),
+    set: (key, record) => records.set(key, structuredClone(record)),
+    delete: key => records.delete(key),
+  };
+  const inline = {
+    [sPersistentContext]: "ctx-rerun-needed",
+    async work(value) {
+      executions += 1;
+      return { value, executions };
+    },
+  };
+  const importPersist = createPersistentImporter({
+    storageForModule: () => storage,
+    hash: () => "rerun-key",
+    rerunNeeded: callIdentity => callIdentity.operation === "work" && callIdentity.args[0] === "force",
+  });
+  const operations = await importPersist(inline);
+
+  records.set("rerun-key", { status: "fulfilled", value: { value: "cached", executions: 0 } });
+  assert.deepEqual(await operations.work("normal"), { value: "cached", executions: 0 });
+  assert.equal(executions, 0);
+
+  assert.deepEqual(await operations.work("force"), { value: "force", executions: 1 });
+  assert.equal(executions, 1);
+  assert.equal(records.get("rerun-key").status, "fulfilled");
+  assert.deepEqual(records.get("rerun-key").value, { value: "force", executions: 1 });
+
+  await assert.rejects(
+    async () => createPersistentImporter({
+      storageForModule: () => storage,
+      rerunNeeded: "not a function",
+    })(inline),
+    /rerunNeeded must be a function/,
+  );
+});
+
+test("persistent importer accepts inline object, array, and function modules", async () => {
+  const records = new Map();
+  const storage = {
+    get: key => records.get(key),
+    set: (key, record) => records.set(key, structuredClone(record)),
+    delete: key => records.delete(key),
+  };
+  const importPersist = createPersistentImporter({
+    storageForModule: () => storage,
+    hash: serialized => serialized,
+  });
+
+  const objectModule = {
+    [sPersistentContext]: "ctx-inline-object",
+    marker: "object value",
+    async double(value) {
+      return value * 2;
+    },
+  };
+  const objectOperations = await importPersist(objectModule);
+  assert.equal(objectOperations.marker, "object value");
+  assert.equal(await objectOperations.double(4), 8);
+  const objectSignature = [...records.keys()].find(key => key.includes('"ctx-inline-object"'));
+  assert.ok(objectSignature, "object module signature should include the context");
+
+  const arrayModule = [
+    async function triple(value) { return value * 3; },
+    "non-function entry",
+    (async function () {}),
+  ];
+  arrayModule[sPersistentContext] = "ctx-inline-array";
+  const arrayOperations = await importPersist(arrayModule);
+  assert.deepEqual(Object.keys(arrayOperations), ["triple"]);
+  assert.equal(await arrayOperations.triple(3), 9);
+  assert.ok([...records.keys()].some(key => key.includes('"ctx-inline-array"')));
+
+  const functionModule = async function solo(value) { return `solo:${value}`; };
+  functionModule[sPersistentContext] = "ctx-inline-function";
+  const functionOperations = await importPersist(functionModule);
+  assert.deepEqual(Object.keys(functionOperations), ["solo"]);
+  assert.equal(await functionOperations.solo("a"), "solo:a");
+  assert.ok([...records.keys()].some(key => key.includes('"ctx-inline-function"')));
+
+  const secondObjectOperations = await importPersist(objectModule);
+  assert.equal(await secondObjectOperations.double(4), 8);
+});
+
+test("persistent importer rejects inline modules without a persistent context", async () => {
+  const importPersist = createPersistentImporter({
+    storageForModule: () => ({ get: () => undefined, set() {} }),
+  });
+  await assert.rejects(
+    importPersist(async function orphan() {}),
+    /Cannot find package|Cannot find module|ERR_MODULE_NOT_FOUND/,
+  );
+  await assert.rejects(
+    importPersist([async function orphan() {}]),
+    /Cannot find package|Cannot find module|ERR_MODULE_NOT_FOUND/,
+  );
 });
 
 test("package publishes the hash module imported by the importer", async () => {
